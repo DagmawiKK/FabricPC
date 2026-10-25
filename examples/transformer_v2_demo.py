@@ -22,6 +22,7 @@ Usage:
     PYTHONPATH=. python examples/transformer_v2_demo.py
     PYTHONPATH=. python examples/transformer_v2_demo.py --mode backprop --lr 1e-3
     PYTHONPATH=. python examples/transformer_v2_demo.py --mode pc --depth 6 --num_epochs 10
+    PYTHONPATH=. python examples/transformer_v2_demo.py --tasks 3 --replay-fraction 0.2 --replay-targets teacher
 
 
 Results (default call, cuda12, rtx3090, jax 0.10.1, can vary
@@ -44,13 +45,21 @@ ROMEO: marencan net s ieat aceaimes thall dathak: Tha blag an wince'd ate.
 """
 
 import argparse
+import hashlib
+import json
 import jax
 import jax.numpy as jnp
+import numpy as np
 from fabricpc.graph_initialization import initialize_params
 from fabricpc.training import evaluate, generate, IterContext, train
 from fabricpc.core.inference import InferenceSGDNormClip
 from fabricpc.models import create_deep_transformer
-from fabricpc.utils.data import CharDataLoader, BpeDataLoader
+from fabricpc.training.replay import (
+    HardTargets,
+    ReplayContext,
+    SelfReplay,
+    TeacherTargets,
+)
 import optax
 import time
 from fabricpc import setup_jax
@@ -180,7 +189,162 @@ def parse_args():
     parser.add_argument(
         "--verbose", action="store_true", help="Print per-batch training energy"
     )
+    parser.add_argument(
+        "--tasks", type=int, default=1, help="Chronological token tasks"
+    )
+    parser.add_argument(
+        "--replay-fraction",
+        type=float,
+        default=0.0,
+        help="Replay rows / total batch rows",
+    )
+    parser.add_argument("--replay-targets", choices=["hard", "teacher"], default="hard")
+    parser.add_argument("--replay-windows", type=int, default=128)
+    parser.add_argument(
+        "--replay-cache", default=None, help="Optional persistent cache directory"
+    )
+    parser.add_argument(
+        "--replay-start-token",
+        type=int,
+        default=None,
+        help="BOS/corpus ID; default cue is newline (char) or the first corpus token (BPE)",
+    )
+    parser.add_argument(
+        "--replay-max-token-fraction",
+        type=float,
+        default=None,
+        help="Optional repetitive-sample filter; disabled by default",
+    )
     return parser.parse_args(), parser
+
+
+class _TokenTaskLoader:
+    """Windows within one task segment, using the experiment's fixed token IDs."""
+
+    def __init__(self, data, seq_len, batch_size, seed, shuffle=True):
+        self.data = np.asarray(data, dtype=np.int32)
+        self.seq_len, self.batch_size = seq_len, batch_size
+        self.seed, self.shuffle, self.epoch = seed, shuffle, 0
+        self.num_sequences = len(data) - seq_len
+        if self.num_sequences < batch_size:
+            raise ValueError(
+                "each task segment must contain at least one complete batch"
+            )
+
+    def __len__(self):
+        return self.num_sequences // self.batch_size
+
+    def __iter__(self):
+        indices = np.arange(self.num_sequences)
+        if self.shuffle:
+            np.random.default_rng(self.seed + self.epoch).shuffle(indices)
+        self.epoch += 1
+        for start in range(0, len(self) * self.batch_size, self.batch_size):
+            ids = indices[start : start + self.batch_size]
+            yield (
+                np.stack([self.data[i : i + self.seq_len] for i in ids]),
+                np.stack([self.data[i + 1 : i + self.seq_len + 1] for i in ids]),
+            )
+
+
+def _make_tasks(train_loader, test_loader, args):
+    """Partition tokens before windows, avoiding overlap across task segments."""
+    return [
+        (
+            _TokenTaskLoader(a, args.seq_len, args.batch_size, args.seed + i),
+            _TokenTaskLoader(b, args.seq_len, args.batch_size, args.seed + i, False),
+        )
+        for i, (a, b) in enumerate(
+            zip(
+                np.array_split(train_loader.data, args.tasks),
+                np.array_split(test_loader.data, args.tasks),
+            )
+        )
+    ]
+
+
+def _train_tasks(
+    params,
+    structure,
+    tasks,
+    optimizer,
+    config,
+    train_key,
+    eval_key,
+    replay_key,
+    replay,
+    tokenizer_id,
+    start_token,
+    algorithm,
+    verbose=False,
+):
+    """Paper-based replay over chronological segments; report actual updated exposure.
+
+    An ordinary start cue adapts the paper's BOS/corpus-token initialization to
+    demo corpora without trained BOS markers. Segments test the mechanism, not factual CL.
+    """
+    opt_state = None
+    for index, (loader, _) in enumerate(tasks):
+        prepared = None
+        if index and replay.fraction:
+            prepared = replay.prepare(
+                teacher_params=params,
+                structure=structure,
+                context=ReplayContext(f"task-{index}", tokenizer_id, (start_token,)),
+                rng_key=jax.random.fold_in(replay_key, index),
+            )
+            loader = prepared.mix(loader)
+        exposure = {"current_tokens": 0, "replay_tokens": 0}
+
+        def on_step(ctx):
+            mask = ctx.batch.get("replay_mask", np.zeros(ctx.batch["x"].shape[0], bool))
+            replay_tokens = int(np.asarray(mask).sum()) * ctx.batch["x"].shape[1]
+            exposure["replay_tokens"] += replay_tokens
+            exposure["current_tokens"] += ctx.batch["x"].size - replay_tokens
+            if verbose and (ctx.batch_idx + 1) % 50 == 0:
+                print(f"Task {index + 1}, batch {ctx.batch_idx + 1}: {ctx.metrics}")
+
+        result = train(
+            params,
+            structure,
+            loader,
+            optimizer,
+            config,
+            jax.random.fold_in(train_key, index),
+            algorithm=algorithm,
+            opt_state=opt_state,
+            verbose=verbose,
+            iter_callback=on_step,
+        )
+        params, opt_state = result.params, result.opt_state
+        scores = {
+            f"task-{old + 1}": evaluate(
+                params,
+                structure,
+                test,
+                config,
+                jax.random.fold_in(jax.random.fold_in(eval_key, index), old),
+                algorithm=algorithm,
+            )
+            for old, (_, test) in enumerate(tasks[: index + 1])
+        }
+        print(
+            "CL_RESULT "
+            + json.dumps(
+                {
+                    "task": index + 1,
+                    "algorithm": algorithm,
+                    "replay_fraction": replay.fraction if prepared is not None else 0.0,
+                    "replay_targets": replay.targets.cache_key,
+                    "updates": result.step,
+                    **exposure,
+                    "replay": dict(prepared.stats) if prepared is not None else {},
+                    "evaluation": scores,
+                },
+                sort_keys=True,
+            )
+        )
+    return result
 
 
 def main(args=None):
@@ -188,6 +352,8 @@ def main(args=None):
         args, _ = parse_args()
 
     use_pc = args.mode == "pc"
+    if args.tasks < 1 or (args.replay_fraction and args.tasks == 1):
+        raise ValueError("use --tasks >= 2 for replay; --tasks must be positive")
 
     # --- Resolve tuned defaults for any arg left unset (None sentinel) ---
     # An explicit CLI value overrides; otherwise we fill from the tokenizer's
@@ -203,6 +369,8 @@ def main(args=None):
     print(f"{'PC' if use_pc else 'Backprop'} mode: batch_size={batch_size}")
 
     # --- Data ---
+    from fabricpc.utils.data import CharDataLoader, BpeDataLoader
+
     if use_bpe:
         train_loader = BpeDataLoader(
             "train",
@@ -228,6 +396,7 @@ def main(args=None):
 
     vocab_size = train_loader.vocab_size
     char_to_ix = train_loader.token_to_idx if use_bpe else train_loader.char_to_idx
+    tasks = _make_tasks(train_loader, test_loader, args) if args.tasks > 1 else None
 
     # --- Model ---
     structure = create_deep_transformer(
@@ -255,7 +424,11 @@ def main(args=None):
     print(f"Model parameters: {n_params:,}")
 
     train_config = {"num_epochs": args.num_epochs}
-    steps_per_epoch = train_loader.num_sequences // batch_size
+    steps_per_epoch = (
+        sum(len(loader) for loader, _ in tasks)
+        if tasks
+        else train_loader.num_sequences // batch_size
+    )
     schedule = optax.cosine_decay_schedule(
         init_value=args.lr,
         decay_steps=max(1, round(args.num_epochs * steps_per_epoch)),
@@ -273,17 +446,52 @@ def main(args=None):
                 f"Energy: {ctx.metrics['energy']:.4f}"
             )
 
-    result = train(
-        params,
-        structure,
-        train_loader,
-        optimizer,
-        train_config,
-        train_key,
-        algorithm="pc" if use_pc else "backprop",
-        verbose=True,
-        iter_callback=iter_callback if args.verbose else None,
-    )
+    if tasks is None:
+        result = train(
+            params,
+            structure,
+            train_loader,
+            optimizer,
+            train_config,
+            train_key,
+            algorithm="pc" if use_pc else "backprop",
+            verbose=True,
+            iter_callback=iter_callback if args.verbose else None,
+        )
+    else:
+        tokenizer_id = hashlib.sha256(
+            json.dumps(char_to_ix, sort_keys=True).encode()
+        ).hexdigest()
+        start_token = args.replay_start_token
+        if start_token is None:
+            start_token = (
+                int(train_loader.data[0]) if use_bpe else char_to_ix.get("\n", 0)
+            )
+        replay = SelfReplay(
+            fraction=args.replay_fraction,
+            max_windows=args.replay_windows,
+            targets=(
+                TeacherTargets() if args.replay_targets == "teacher" else HardTargets()
+            ),
+            cache_dir=args.replay_cache,
+            algorithm=args.mode,
+            max_token_fraction=args.replay_max_token_fraction,
+        )
+        result = _train_tasks(
+            params,
+            structure,
+            tasks,
+            optimizer,
+            train_config,
+            train_key,
+            eval_key,
+            jax.random.fold_in(master_rng_key, 10_000),
+            replay,
+            tokenizer_id,
+            start_token,
+            args.mode,
+            args.verbose,
+        )
     trained_params = result.params
 
     print(f"Training completed in {time.time() - start:.1f}s")
