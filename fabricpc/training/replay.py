@@ -291,18 +291,26 @@ class SelfReplay:
     runs reuse token caches when teacher/context/seed match. Quality filtering
     is opt-in and changes the sampled distribution. max_bytes bounds uncompressed
     cache arrays; generation/scoring work is chunked by preparation_batch_size.
+    Prediction uses the feedforward ("backprop") path regardless of how teacher
+    weights were learned. Full-window PC settling can see suffix information
+    absent during prefix generation and is not supported for teacher labeling.
     """
 
     fraction: float = 0.2
     max_windows: int = 128
     targets: ReplayTargets = HardTargets()
     cache_dir: str | Path | None = None
-    algorithm: str = "pc"
+    algorithm: str = "backprop"
     preparation_batch_size: int = 16
     max_bytes: int = 256 << 20
     max_token_fraction: float | None = None
 
     def __post_init__(self):
+        if self.algorithm != "backprop":
+            raise ValueError(
+                "replay requires feedforward prediction (algorithm='backprop'); "
+                "teacher and student weights may still be trained with PC"
+            )
         if not math.isfinite(self.fraction) or not 0 <= self.fraction < 1:
             raise ValueError("fraction must be finite and in [0, 1)")
         for name in ("max_windows", "preparation_batch_size", "max_bytes"):

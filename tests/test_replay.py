@@ -127,13 +127,12 @@ def test_cache_invalidation_and_corruption(
 ):
     structure, params = token_model
     replay = SelfReplay(max_windows=2, cache_dir=tmp_path)
-    for ctx, model, algorithm in [
-        (context, params, "pc"),
-        (replace(context, tokenizer_id="different"), params, "pc"),
-        (context, jax.tree_util.tree_map(lambda p: p + 0.01, params), "pc"),
-        (context, params, "backprop"),
+    for ctx, model in [
+        (context, params),
+        (replace(context, tokenizer_id="different"), params),
+        (context, jax.tree_util.tree_map(lambda p: p + 0.01, params)),
     ]:
-        result = replace(replay, algorithm=algorithm).prepare(
+        result = replay.prepare(
             teacher_params=model, structure=structure, context=ctx, rng_key=rng_key
         )
         assert not result.stats["token_cache_hit"]
@@ -201,9 +200,7 @@ def test_real_replay_training_and_post_optimizer_gate(
 ):
     structure, params = token_model
     before = jax.tree_util.tree_map(np.array, params)
-    replay = SelfReplay(
-        max_windows=2, targets=target_rule, algorithm=algorithm, fraction=0.5
-    )
+    replay = SelfReplay(max_windows=2, targets=target_rule, fraction=0.5)
     prepared = replay.prepare(
         teacher_params=params,
         structure=structure,
@@ -295,3 +292,16 @@ def test_generation_uses_matching_prefix_positions(monkeypatch, rng_key):
         None, None, jnp.array([[0], [2]]), 3, rng_key, "backprop"
     )
     np.testing.assert_array_equal(samples, [[0, 1, 2, 3], [2, 3, 0, 1]])
+
+
+def test_pc_teacher_prediction_is_rejected():
+    with pytest.raises(ValueError, match="feedforward prediction"):
+        SelfReplay(algorithm="pc")
+
+
+def test_default_teacher_predictions_are_prefix_invariant(token_model, rng_key):
+    structure, params = token_model
+    inputs = jnp.array([[0, 1, 2], [0, 3, 3]], dtype=jnp.int32)
+    replay = SelfReplay()
+    probs = replay_module._predict(params, structure, inputs, rng_key, replay.algorithm)
+    np.testing.assert_array_equal(probs[0, 0], probs[1, 0])

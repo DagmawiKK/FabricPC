@@ -17,17 +17,22 @@ Supports two training modes:
   - Backpropagation: standard end-to-end gradient training
 Both run through fabricpc.training.train; pass a mesh for data parallelism
 (see examples/mnist_multi_gpu.py).
+Replay prediction and evaluation default to feedforward independently of training.
+Multi-task runs reserve the trailing 10% within each corpus block for evaluation.
 
 Usage:
     PYTHONPATH=. python examples/transformer_v2_demo.py
     PYTHONPATH=. python examples/transformer_v2_demo.py --mode backprop --lr 1e-3
     PYTHONPATH=. python examples/transformer_v2_demo.py --mode pc --depth 6 --num_epochs 10
     PYTHONPATH=. python examples/transformer_v2_demo.py --tasks 3 --replay-fraction 0.2 --replay-targets teacher
+    PYTHONPATH=. python examples/transformer_v2_demo.py --mode pc --tasks 2 --first-task-mode backprop --replay-prediction feedforward --eval-prediction feedforward
 
 
-Results (default call, cuda12, rtx3090, jax 0.10.1, can vary
+Historical results (before feedforward evaluation became the default;
+use --eval-prediction pc for the earlier prediction procedure).
+Measured with cuda12, rtx3090, jax 0.10.1; can vary
 a few points in perplexity in different jax versions / hardware due to
-sensitivity to floating point rounding).
+sensitivity to floating point rounding.
 Model parameters: 108,353
 Vocab Size: 65
 Epoch 1/5 — energy: 2.1198, target_energy: 2.1165
@@ -47,11 +52,14 @@ ROMEO: marencan net s ieat aceaimes thall dathak: Tha blag an wince'd ate.
 import argparse
 import hashlib
 import json
+from pathlib import Path
+import tempfile
+from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
 from fabricpc.graph_initialization import initialize_params
-from fabricpc.training import evaluate, generate, IterContext, train
+from fabricpc.training import evaluate, generate, IterContext, TrainResult, train
 from fabricpc.core.inference import InferenceSGDNormClip
 from fabricpc.models import create_deep_transformer
 from fabricpc.training.replay import (
@@ -62,7 +70,7 @@ from fabricpc.training.replay import (
 )
 import optax
 import time
-from fabricpc import setup_jax
+from fabricpc import setup_jax, __version__
 
 setup_jax()
 
@@ -190,7 +198,16 @@ def parse_args():
         "--verbose", action="store_true", help="Print per-batch training energy"
     )
     parser.add_argument(
-        "--tasks", type=int, default=1, help="Chronological token tasks"
+        "--tasks",
+        type=int,
+        default=1,
+        help="Ordered corpus blocks with within-task holdouts",
+    )
+    parser.add_argument(
+        "--task-test-fraction",
+        type=float,
+        default=0.1,
+        help="Trailing held-out fraction within each task block (multi-task runs)",
     )
     parser.add_argument(
         "--replay-fraction",
@@ -215,7 +232,125 @@ def parse_args():
         default=None,
         help="Optional repetitive-sample filter; disabled by default",
     )
+    parser.add_argument(
+        "--first-task-mode",
+        choices=["pc", "backprop"],
+        default=None,
+        help="Task-1 learning rule; later tasks use --mode (requires --tasks >= 2)",
+    )
+    parser.add_argument("--first-task-epochs", type=float, default=None)
+    parser.add_argument("--first-task-lr", type=float, default=None)
+    parser.add_argument(
+        "--replay-prediction",
+        choices=["feedforward"],
+        default="feedforward",
+        help="Frozen-teacher predictions; independent of teacher/student weight learning",
+    )
+    parser.add_argument(
+        "--eval-prediction",
+        choices=["pc", "feedforward"],
+        default="feedforward",
+        help="Evaluation/generation; PC settling is an experimental diagnostic",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Save stage-boundary model parameters (multi-task runs only)",
+    )
+    parser.add_argument(
+        "--load-first-task-checkpoint",
+        default=None,
+        help="Skip task-1 training and reuse a compatible task-1 model checkpoint",
+    )
+    parser.add_argument(
+        "--stop-after-first-task",
+        action="store_true",
+        help="Prepare/evaluate only task 1; requires --checkpoint-dir",
+    )
     return parser.parse_args(), parser
+
+
+class _FirstTaskPlan(NamedTuple):
+    algorithm: str
+    num_epochs: float
+    optimizer: object
+    learning_rate: float | None = None
+
+
+def _prediction_algorithm(selection):
+    return "backprop" if selection == "feedforward" else "pc"
+
+
+def _parameter_digest(arrays):
+    digest = hashlib.sha256()
+    for value in arrays:
+        value = np.asarray(value)
+        digest.update(str((value.dtype.str, value.shape)).encode())
+        digest.update(value.tobytes())
+    return digest.hexdigest()
+
+
+def _save_checkpoint(path, params, identity, report):
+    """Atomic, pickle-free model snapshot; not an optimizer/sampler resume."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrays = [np.asarray(a) for a in jax.tree_util.tree_leaves(params)]
+    metadata = dict(
+        format_version=1,
+        identity=identity,
+        report=report,
+        parameter_digest=_parameter_digest(arrays),
+    )
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, suffix=".npz", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            np.savez_compressed(
+                stream,
+                metadata=json.dumps(metadata, allow_nan=False),
+                **{f"p{i:04d}": a for i, a in enumerate(arrays)},
+            )
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _load_first_checkpoint(path, template, identity):
+    """Reject a different model, vocabulary, dataset partition, seed or content."""
+    expected, tree = jax.tree_util.tree_flatten(template)
+    with np.load(path, allow_pickle=False) as archive:
+        metadata = json.loads(str(archive["metadata"]))
+        if (
+            metadata.get("format_version") != 1
+            or metadata.get("report", {}).get("task") != 1
+        ):
+            raise ValueError("expected a version-1 task-1 model checkpoint")
+        if metadata.get("identity") != identity:
+            raise ValueError(
+                "checkpoint identity mismatch: model, vocabulary, tasks, data or seed differ"
+            )
+        names = [f"p{i:04d}" for i in range(len(expected))]
+        if set(archive.files) != {"metadata", *names}:
+            raise ValueError("checkpoint parameter inventory mismatch")
+        arrays = [archive[name].copy() for name in names]
+    for old, new in zip(expected, arrays):
+        if (
+            new.shape != old.shape
+            or new.dtype != old.dtype
+            or not np.all(np.isfinite(new))
+        ):
+            raise ValueError(
+                "checkpoint parameter shape, dtype or finite-value mismatch"
+            )
+    if _parameter_digest(arrays) != metadata.get("parameter_digest"):
+        raise ValueError("checkpoint parameter digest mismatch")
+    return (
+        jax.tree_util.tree_unflatten(tree, [jnp.asarray(a) for a in arrays]),
+        metadata["report"],
+    )
 
 
 class _TokenTaskLoader:
@@ -247,20 +382,26 @@ class _TokenTaskLoader:
             )
 
 
-def _make_tasks(train_loader, test_loader, args):
-    """Partition tokens before windows, avoiding overlap across task segments."""
-    return [
-        (
-            _TokenTaskLoader(a, args.seq_len, args.batch_size, args.seed + i),
-            _TokenTaskLoader(b, args.seq_len, args.batch_size, args.seed + i, False),
-        )
-        for i, (a, b) in enumerate(
-            zip(
-                np.array_split(train_loader.data, args.tasks),
-                np.array_split(test_loader.data, args.tasks),
+def _make_tasks(train_loader, args):
+    """Split corpus blocks into disjoint train/test spans before making windows.
+
+    A task is an ordered corpus block, with its own trailing held-out span.
+    These proxy tasks do not establish distinct semantic/domain distributions.
+    """
+    tasks = []
+    for i, block in enumerate(np.array_split(train_loader.data, args.tasks)):
+        split = len(block) - max(1, int(len(block) * args.task_test_fraction))
+        tasks.append(
+            (
+                _TokenTaskLoader(
+                    block[:split], args.seq_len, args.batch_size, args.seed + i
+                ),
+                _TokenTaskLoader(
+                    block[split:], args.seq_len, args.batch_size, args.seed + i, False
+                ),
             )
         )
-    ]
+    return tasks
 
 
 def _train_tasks(
@@ -277,14 +418,61 @@ def _train_tasks(
     start_token,
     algorithm,
     verbose=False,
+    *,
+    first_task=None,
+    evaluation_algorithm=None,
+    checkpoint_dir=None,
+    checkpoint_identity=None,
+    load_first_checkpoint=None,
+    stop_after_first_task=False,
 ):
-    """Paper-based replay over chronological segments; report actual updated exposure.
+    """Replay over caller-defined tasks; report actual updated exposure.
 
     An ordinary start cue adapts the paper's BOS/corpus-token initialization to
     demo corpora without trained BOS markers. Segments test the mechanism, not factual CL.
     """
+    if (checkpoint_dir or load_first_checkpoint) and checkpoint_identity is None:
+        raise ValueError("checkpoint operations require an explicit identity")
+    evaluation_algorithm = evaluation_algorithm or "backprop"
     opt_state = None
     for index, (loader, _) in enumerate(tasks):
+        stage_algorithm = (
+            first_task.algorithm if index == 0 and first_task else algorithm
+        )
+        stage_config = (
+            {
+                **config,
+                "num_epochs": first_task.num_epochs,
+                "learning_rate": first_task.learning_rate,
+            }
+            if index == 0 and first_task
+            else config
+        )
+        stage_optimizer = (
+            first_task.optimizer if index == 0 and first_task else optimizer
+        )
+        if index == 1 and first_task is not None:
+            opt_state = None
+        loaded = None
+        if index == 0 and load_first_checkpoint:
+            params, loaded = _load_first_checkpoint(
+                load_first_checkpoint, params, checkpoint_identity
+            )
+            if first_task and loaded["algorithm"] != first_task.algorithm:
+                raise ValueError(
+                    "checkpoint task-1 learning rule differs from --first-task-mode"
+                )
+            stage_algorithm = loaded["algorithm"]
+        before_training = {
+            f"task-{index+1}": evaluate(
+                params,
+                structure,
+                tasks[index][1],
+                config,
+                jax.random.fold_in(jax.random.fold_in(eval_key, index), index),
+                algorithm=evaluation_algorithm,
+            )
+        }
         prepared = None
         if index and replay.fraction:
             prepared = replay.prepare(
@@ -304,18 +492,21 @@ def _train_tasks(
             if verbose and (ctx.batch_idx + 1) % 50 == 0:
                 print(f"Task {index + 1}, batch {ctx.batch_idx + 1}: {ctx.metrics}")
 
-        result = train(
-            params,
-            structure,
-            loader,
-            optimizer,
-            config,
-            jax.random.fold_in(train_key, index),
-            algorithm=algorithm,
-            opt_state=opt_state,
-            verbose=verbose,
-            iter_callback=on_step,
-        )
+        if loaded is not None:
+            result = TrainResult(params, None, 0, [], [])
+        else:
+            result = train(
+                params,
+                structure,
+                loader,
+                stage_optimizer,
+                stage_config,
+                jax.random.fold_in(train_key, index),
+                algorithm=stage_algorithm,
+                opt_state=opt_state,
+                verbose=verbose,
+                iter_callback=on_step,
+            )
         params, opt_state = result.params, result.opt_state
         scores = {
             f"task-{old + 1}": evaluate(
@@ -324,26 +515,48 @@ def _train_tasks(
                 test,
                 config,
                 jax.random.fold_in(jax.random.fold_in(eval_key, index), old),
-                algorithm=algorithm,
+                algorithm=evaluation_algorithm,
             )
             for old, (_, test) in enumerate(tasks[: index + 1])
         }
-        print(
-            "CL_RESULT "
-            + json.dumps(
-                {
-                    "task": index + 1,
-                    "algorithm": algorithm,
-                    "replay_fraction": replay.fraction if prepared is not None else 0.0,
-                    "replay_targets": replay.targets.cache_key,
-                    "updates": result.step,
-                    **exposure,
-                    "replay": dict(prepared.stats) if prepared is not None else {},
-                    "evaluation": scores,
-                },
-                sort_keys=True,
-            )
-        )
+        report = {
+            "task": index + 1,
+            "algorithm": stage_algorithm,
+            "evaluation_algorithm": evaluation_algorithm,
+            "evaluation_protocol": config.get("evaluation_protocol", "caller-defined"),
+            "pre_training_evaluation": before_training,
+            "task_tokens": {
+                "train": len(tasks[index][0].data),
+                "test": len(tasks[index][1].data),
+            },
+            "replay_prediction_algorithm": replay.algorithm,
+            "source": "checkpoint" if loaded is not None else "trained",
+            "optimizer_reset": index == 1
+            and (first_task is not None or load_first_checkpoint is not None),
+            "num_epochs": 0 if loaded is not None else stage_config["num_epochs"],
+            "learning_rate": (
+                loaded.get("learning_rate")
+                if loaded is not None
+                else stage_config.get("learning_rate")
+            ),
+            "loaded_checkpoint": (
+                str(load_first_checkpoint) if loaded is not None else None
+            ),
+            "inference": config.get("inference"),
+            "replay_fraction": replay.fraction if prepared is not None else 0.0,
+            "replay_targets": replay.targets.cache_key,
+            "updates": result.step,
+            **exposure,
+            "replay": dict(prepared.stats) if prepared is not None else {},
+            "evaluation": scores,
+        }
+        if checkpoint_dir:
+            checkpoint = Path(checkpoint_dir) / f"task-{index+1:03d}.npz"
+            _save_checkpoint(checkpoint, params, checkpoint_identity, report)
+            report["checkpoint"] = str(checkpoint)
+        print("CL_RESULT " + json.dumps(report, sort_keys=True))
+        if index == 0 and stop_after_first_task:
+            break
     return result
 
 
@@ -354,6 +567,27 @@ def main(args=None):
     use_pc = args.mode == "pc"
     if args.tasks < 1 or (args.replay_fraction and args.tasks == 1):
         raise ValueError("use --tasks >= 2 for replay; --tasks must be positive")
+    first_task_requested = any(
+        value is not None
+        for value in (args.first_task_mode, args.first_task_epochs, args.first_task_lr)
+    )
+    if args.tasks == 1 and (
+        first_task_requested
+        or args.checkpoint_dir
+        or args.load_first_task_checkpoint
+        or args.stop_after_first_task
+    ):
+        raise ValueError("first-task controls and checkpoints require --tasks >= 2")
+    if args.stop_after_first_task and not args.checkpoint_dir:
+        raise ValueError("--stop-after-first-task requires --checkpoint-dir")
+    for name in ("first_task_epochs", "first_task_lr"):
+        value = getattr(args, name)
+        if value is not None and (not np.isfinite(value) or value <= 0):
+            raise ValueError(f"{name} must be finite and positive")
+    if not np.isfinite(args.task_test_fraction) or not 0 < args.task_test_fraction < 1:
+        raise ValueError("task_test_fraction must be finite and in (0, 1)")
+    evaluation_algorithm = _prediction_algorithm(args.eval_prediction)
+    replay_algorithm = _prediction_algorithm(args.replay_prediction)
 
     # --- Resolve tuned defaults for any arg left unset (None sentinel) ---
     # An explicit CLI value overrides; otherwise we fill from the tokenizer's
@@ -367,6 +601,21 @@ def main(args=None):
     # --- Batch size ---
     batch_size = args.batch_size
     print(f"{'PC' if use_pc else 'Backprop'} mode: batch_size={batch_size}")
+    if (
+        first_task_requested
+        or args.load_first_task_checkpoint
+        or args.replay_prediction
+        or args.eval_prediction
+    ):
+        first_mode = (
+            "checkpoint"
+            if args.load_first_task_checkpoint
+            else (args.first_task_mode or args.mode)
+        )
+        print(
+            f"Training plan: task 1={first_mode}; later tasks={args.mode}; "
+            f"teacher prediction={replay_algorithm}; evaluation={evaluation_algorithm}"
+        )
 
     # --- Data ---
     from fabricpc.utils.data import CharDataLoader, BpeDataLoader
@@ -396,7 +645,17 @@ def main(args=None):
 
     vocab_size = train_loader.vocab_size
     char_to_ix = train_loader.token_to_idx if use_bpe else train_loader.char_to_idx
-    tasks = _make_tasks(train_loader, test_loader, args) if args.tasks > 1 else None
+    tasks = _make_tasks(train_loader, args) if args.tasks > 1 else None
+    if tasks is not None:
+        print(
+            "Task evaluation: chronological-within-task-v2; "
+            "ordered corpus blocks, not a semantic/domain benchmark"
+        )
+        for index, (task_train, task_test) in enumerate(tasks, 1):
+            print(
+                f"Task {index}: train_tokens={len(task_train.data)}; "
+                f"test_tokens={len(task_test.data)}"
+            )
 
     # --- Model ---
     structure = create_deep_transformer(
@@ -423,9 +682,26 @@ def main(args=None):
     n_params = sum(x.size for x in jax.tree_util.tree_leaves(params))
     print(f"Model parameters: {n_params:,}")
 
-    train_config = {"num_epochs": args.num_epochs}
+    train_config = {
+        "num_epochs": args.num_epochs,
+        "learning_rate": args.lr,
+        "evaluation_protocol": "chronological-within-task-v2",
+        "inference": {
+            "eta_infer": args.eta_infer,
+            "infer_steps": args.infer_steps,
+            "max_norm": 5.0,
+            "latent_decay": 0.0,
+        },
+    }
     steps_per_epoch = (
-        sum(len(loader) for loader, _ in tasks)
+        sum(
+            len(loader)
+            for loader, _ in (
+                tasks[1:]
+                if first_task_requested or args.load_first_task_checkpoint
+                else tasks
+            )
+        )
         if tasks
         else train_loader.num_sequences // batch_size
     )
@@ -462,6 +738,53 @@ def main(args=None):
         tokenizer_id = hashlib.sha256(
             json.dumps(char_to_ix, sort_keys=True).encode()
         ).hexdigest()
+        checkpoint_identity = {
+            "fabricpc_version": __version__,
+            "model": {
+                key: getattr(args, key)
+                for key in (
+                    "depth",
+                    "embed_dim",
+                    "num_heads",
+                    "mlp_dim",
+                    "seq_len",
+                    "weight_init_std",
+                )
+            },
+            "vocab_size": vocab_size,
+            "tokenizer": args.tokenizer,
+            "vocabulary_hash": tokenizer_id,
+            "tasks": args.tasks,
+            "seed": args.seed,
+            "dataset": "tiny_shakespeare",
+            "partition": "chronological-within-task-v2",
+            "task_test_fraction": args.task_test_fraction,
+            "train_hash": hashlib.sha256(
+                np.asarray(train_loader.data).tobytes()
+            ).hexdigest(),
+            "test_hash": hashlib.sha256(
+                np.asarray(test_loader.data).tobytes()
+            ).hexdigest(),
+        }
+        first_task = None
+        if first_task_requested:
+            first_epochs = (
+                args.first_task_epochs
+                if args.first_task_epochs is not None
+                else args.num_epochs
+            )
+            first_lr = args.first_task_lr if args.first_task_lr is not None else args.lr
+            first_schedule = optax.cosine_decay_schedule(
+                init_value=first_lr,
+                decay_steps=max(1, round(first_epochs * len(tasks[0][0]))),
+                alpha=0.1,
+            )
+            first_task = _FirstTaskPlan(
+                args.first_task_mode or args.mode,
+                first_epochs,
+                optax.adam(first_schedule),
+                first_lr,
+            )
         start_token = args.replay_start_token
         if start_token is None:
             start_token = (
@@ -474,7 +797,7 @@ def main(args=None):
                 TeacherTargets() if args.replay_targets == "teacher" else HardTargets()
             ),
             cache_dir=args.replay_cache,
-            algorithm=args.mode,
+            algorithm=replay_algorithm,
             max_token_fraction=args.replay_max_token_fraction,
         )
         result = _train_tasks(
@@ -491,12 +814,20 @@ def main(args=None):
             start_token,
             args.mode,
             args.verbose,
+            first_task=first_task,
+            evaluation_algorithm=evaluation_algorithm,
+            checkpoint_dir=args.checkpoint_dir,
+            checkpoint_identity=checkpoint_identity,
+            load_first_checkpoint=args.load_first_task_checkpoint,
+            stop_after_first_task=args.stop_after_first_task,
         )
     trained_params = result.params
 
     print(f"Training completed in {time.time() - start:.1f}s")
 
     # --- Evaluate ---
+    if tasks is not None:
+        print("Final corpus diagnostic: original global test split")
     eval_start = time.time()
     metrics = evaluate(
         trained_params,
@@ -504,7 +835,7 @@ def main(args=None):
         test_loader,
         train_config,
         eval_key,
-        algorithm="pc" if use_pc else "backprop",
+        algorithm=evaluation_algorithm,
     )
     print(f"Evaluation completed in {time.time() - eval_start:.1f}s")
 
@@ -533,7 +864,7 @@ def main(args=None):
         max_new_tokens=200,
         rng_key=gen_key,
         temperature=0.8,
-        algorithm="pc" if use_pc else "backprop",
+        algorithm=evaluation_algorithm,
     )
 
     # Decode - skip the prompt padding, decode only from where prompt starts
