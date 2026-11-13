@@ -183,16 +183,11 @@ def _predict(params, structure, inputs, key, algorithm):
     return state.nodes[structure.task_map["y"]].z_mu
 
 
-def _generate(params, structure, prompt, max_new_tokens, rng_key, algorithm):
-    """Sample at each prefix position, matching cached training positions.
-
-    The public sliding-window generator left-pads short prompts and reads the
-    last position. Replay instead starts at position zero, with unused future
-    positions right-padded; the supplied token model must be causal.
-    """
+def _generation_kernel(structure, max_new_tokens, algorithm):
+    """Compile once per preparation; teacher values remain dynamic inputs."""
 
     @jax.jit
-    def sample(key):
+    def sample(params, prompt, key):
         tokens = jnp.zeros((prompt.shape[0], max_new_tokens + 1), jnp.int32)
         tokens = tokens.at[:, :1].set(prompt)
 
@@ -200,14 +195,27 @@ def _generate(params, structure, prompt, max_new_tokens, rng_key, algorithm):
             tokens, key = carry
             key, infer_key, sample_key = jax.random.split(key, 3)
             probs = _predict(params, structure, tokens[:, :-1], infer_key, algorithm)
-            # Temperature one, full vocabulary, and exactly zero mass stays zero.
             next_token = jax.random.categorical(sample_key, jnp.log(probs[:, index]))
             return (tokens.at[:, index + 1].set(next_token), key), None
 
         (tokens, _), _ = jax.lax.scan(step, (tokens, key), jnp.arange(max_new_tokens))
         return tokens
 
-    return sample(rng_key)
+    return sample
+
+
+def _generate(
+    params, structure, prompt, max_new_tokens, rng_key, algorithm, sampler=None
+):
+    """Sample at each prefix position, matching cached training positions.
+
+    The public sliding-window generator left-pads short prompts and reads the
+    last position. Replay instead starts at position zero, with unused future
+    positions right-padded; the supplied token model must be causal.
+    """
+
+    sampler = sampler or _generation_kernel(structure, max_new_tokens, algorithm)
+    return sampler(params, prompt, rng_key)
 
 
 @dataclass(frozen=True)
@@ -304,6 +312,7 @@ class SelfReplay:
     preparation_batch_size: int = 16
     max_bytes: int = 256 << 20
     max_token_fraction: float | None = None
+    deduplicate: bool = False
 
     def __post_init__(self):
         if self.algorithm != "backprop":
@@ -311,6 +320,8 @@ class SelfReplay:
                 "replay requires feedforward prediction (algorithm='backprop'); "
                 "teacher and student weights may still be trained with PC"
             )
+        if not isinstance(self.deduplicate, bool):
+            raise ValueError("deduplicate must be boolean")
         if not math.isfinite(self.fraction) or not 0 <= self.fraction < 1:
             raise ValueError("fraction must be finite and in [0, 1)")
         for name in ("max_windows", "preparation_batch_size", "max_bytes"):
@@ -387,7 +398,7 @@ class SelfReplay:
             for name, node in structure.nodes.items()
         }
         description = {
-            "version": 1,
+            "version": 2,
             "jax_version": jax.__version__,
             "teacher": _digest(jax.tree_util.tree_leaves(teacher)),
             "nodes": node_specs,
@@ -401,18 +412,23 @@ class SelfReplay:
             "windows": self.max_windows,
             "batch_size": self.preparation_batch_size,
             "max_token_fraction": self.max_token_fraction,
+            "deduplicate": self.deduplicate,
         }
         identity = hashlib.sha256(
             json.dumps(description, sort_keys=True).encode()
         ).hexdigest()
         directory = Path(self.cache_dir) if self.cache_dir is not None else None
         token_path = directory / f"{identity}.tokens.npz" if directory else None
-        loaded = _read_cache(token_path, identity, 3)
+        loaded = _read_cache(token_path, identity, 5)
         token_hit = loaded is not None
         rejected = 0
+        duplicates = 0
+        attempts = 0
         generation_start = time.perf_counter()
         if loaded is None:
             windows = []
+            seen = set()
+            sampler = _generation_kernel(structure, length, self.algorithm)
             for index, start_id in enumerate(starts):
                 quota = self.max_windows // len(starts) + (
                     index < self.max_windows % len(starts)
@@ -430,20 +446,26 @@ class SelfReplay:
                         max_new_tokens=length,
                         rng_key=key,
                         algorithm=self.algorithm,
+                        sampler=sampler,
                     )
                     samples = np.asarray(jax.block_until_ready(samples), dtype=np.int32)
                     for sample in samples:
                         frequency = (
                             np.bincount(sample[1:], minlength=vocab).max() / length
                         )
+                        signature = sample.tobytes()
                         if (
-                            self.max_token_fraction is None
-                            or frequency <= self.max_token_fraction
+                            self.max_token_fraction is not None
+                            and frequency > self.max_token_fraction
                         ):
-                            accepted.append(sample)
-                        else:
                             rejected += 1
+                        elif self.deduplicate and signature in seen:
+                            duplicates += 1
+                        else:
+                            accepted.append(sample)
+                            seen.add(signature)
                     attempted += count
+                    attempts += count
                 if len(accepted) != quota:
                     raise ValueError(
                         f"quality filter exhausted generation budget for start token {start_id}"
@@ -451,9 +473,15 @@ class SelfReplay:
                 windows.extend(accepted)
             windows = np.stack(windows)
             x, hard = windows[:, :-1].copy(), windows[:, 1:].copy()
-            loaded = [x, hard, np.asarray(rejected, dtype=np.int64)]
+            loaded = [
+                x,
+                hard,
+                np.asarray(rejected, dtype=np.int64),
+                np.asarray(duplicates, dtype=np.int64),
+                np.asarray(attempts, dtype=np.int64),
+            ]
             _write_cache(token_path, identity, loaded)
-        x, hard, stored_rejected = loaded
+        x, hard, stored_rejected, stored_duplicates, stored_attempts = loaded
         shape = (self.max_windows, length)
         _validate_ids(x, shape, vocab, "replay inputs")
         _validate_ids(hard, shape, vocab, "replay targets")
@@ -511,8 +539,15 @@ class SelfReplay:
         x.setflags(write=False)
         targets.setflags(write=False)
         stats = {
+            "rejected_duplicates": int(stored_duplicates),
+            "generation_attempts": int(stored_attempts),
             "windows": len(x),
-            "rejected": int(stored_rejected),
+            "rejected": int(stored_rejected) + int(stored_duplicates),
+            "rejected_repetition": int(stored_rejected),
+            "unique_windows": len(np.unique(x, axis=0)),
+            "max_observed_token_fraction": float(
+                max(np.bincount(s, minlength=vocab).max() / length for s in hard)
+            ),
             "generation_seconds": generation_seconds,
             "scoring_seconds": scoring_seconds,
             "preparation_seconds": time.perf_counter() - preparation_start,

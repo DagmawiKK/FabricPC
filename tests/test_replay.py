@@ -299,6 +299,28 @@ def test_pc_teacher_prediction_is_rejected():
         SelfReplay(algorithm="pc")
 
 
+def test_duplicate_filter_retries_and_counts(token_model, rng_key, monkeypatch):
+    structure, params = token_model
+    calls = []
+
+    def generate(params, structure, prompt, max_new_tokens, **kwargs):
+        calls.append(len(prompt))
+        row = [0, 1, 2, 3] if len(calls) == 1 else [0, 2, 3, 0]
+        return jnp.asarray([row] * len(prompt))
+
+    monkeypatch.setattr(replay_module, "_generate", generate)
+    prepared = SelfReplay(max_windows=2, deduplicate=True).prepare(
+        teacher_params=params,
+        structure=structure,
+        context=ReplayContext("dedup", "vocab", (0,)),
+        rng_key=rng_key,
+    )
+    assert calls == [2, 1]
+    assert prepared.stats["rejected_duplicates"] == prepared.stats["rejected"] == 1
+    assert prepared.stats["generation_attempts"] == 3
+    assert prepared.stats["unique_windows"] == 2
+
+
 def test_default_teacher_predictions_are_prefix_invariant(token_model, rng_key):
     structure, params = token_model
     inputs = jnp.array([[0, 1, 2], [0, 3, 3]], dtype=jnp.int32)
